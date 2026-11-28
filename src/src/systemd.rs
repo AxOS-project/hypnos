@@ -124,35 +124,48 @@ pub async fn restart() -> anyhow::Result<()> {
 }
 
 pub async fn install() -> anyhow::Result<()> {
+    let manager = get_manager().await?;
+    let was_enabled = check_service_installed() && is_enabled().await.unwrap_or(false);
 
-    if check_service_installed() {
-        info!("Service {} already installed...", SERVICE_NAME);
-        return Ok(());
-    } else {
-
-        let xdg_dirs = xdg::BaseDirectories::new();
-        
-        let config_home = xdg_dirs.get_config_home().unwrap();
-        let systemd_dir = config_home.join("systemd/user");
-        fs::create_dir_all(&systemd_dir)?;
-        let service_path = systemd_dir.join(SERVICE_NAME);
-
-        let current_exe = std::env::current_exe()?;
-        let exe_str = current_exe.to_str().unwrap_or("hypnos");
-
-        let content = SERVICE_TEMPLATE.replace("@BIN_PATH@", exe_str);
-        let home_dir = std::env::var("HOME").unwrap();
-        let content = content.replace("@HOME@", &home_dir);
-
-        fs::write(&service_path, content)?;
-        info!("Wrote service file to {:?}", service_path);
-
-        let manager = get_manager().await?;
-        manager.reload().await?;
-        info!("Systemd daemon reloaded.");
-
-        return Ok(());
+    // Disable first so systemd removes symlinks for old [Install] targets (e.g. default.target)
+    if was_enabled {
+        if let Err(e) = manager.disable_unit_files(&[SERVICE_NAME], false).await {
+            warn!("Failed to disable existing service before updating: {}", e);
+        }
     }
+
+    let xdg_dirs = xdg::BaseDirectories::new();
+
+    let config_home = xdg_dirs.get_config_home().unwrap();
+    let systemd_dir = config_home.join("systemd/user");
+    fs::create_dir_all(&systemd_dir)?;
+    let service_path = systemd_dir.join(SERVICE_NAME);
+
+    let current_exe = std::env::current_exe()?;
+    let exe_str = current_exe.to_str().unwrap_or("hypnos");
+
+    let content = SERVICE_TEMPLATE.replace("@BIN_PATH@", exe_str);
+    let home_dir = std::env::var("HOME").unwrap();
+    let content = content.replace("@HOME@", &home_dir);
+
+    fs::write(&service_path, content)?;
+    info!("Wrote service file to {:?}", service_path);
+
+    manager.reload().await?;
+    info!("Systemd daemon reloaded.");
+
+    // Re-enable so systemd creates symlinks matching the updated [Install] section
+    if was_enabled {
+        match manager.enable_unit_files(&[SERVICE_NAME], false, true).await {
+            Ok(_) => {
+                manager.reload().await?;
+                info!("Service re-enabled with updated unit file.");
+            }
+            Err(e) => error!("Failed to re-enable service: {}", e),
+        }
+    }
+
+    Ok(())
 }
 
 pub async fn enable() -> anyhow::Result<()> {
